@@ -986,9 +986,9 @@ static uint64_t
 rand64 (void)
 {
   uint64_t x = 0;
-  if (getrandom (&x, sizeof x, 0) == (ssize_t)sizeof x)
-    return x;
-  return (uint64_t)time (NULL) << 32 | (uint64_t)(unsigned)getpid ();
+  if (getrandom (&x, sizeof x, 0) != (ssize_t)sizeof x)
+    die ("getrandom failed");
+  return x;
 }
 static void
 send_ctrl (const struct sockaddr_storage *dst, socklen_t dl, uint8_t type,
@@ -1021,7 +1021,7 @@ tx_encrypt_batch (struct txctx *t)
         {
           uint8_t *ct[4], *mc[4];
           const uint8_t *pt[4], *ad[4], *nn[4];
-          static uint8_t nonce[4][32];
+          uint8_t nonce[4][32];
           uint8_t mac[4][32];
           size_t pt_len = t->lens[i] - 12 - 16;
           for (int k = 0; k < 4; k++)
@@ -1238,8 +1238,7 @@ tx_thread (void *unused)
   t.slots = malloc (BATCH * t.slot);
   t.n = 0;
   uint8_t *in = malloc (65536 + 16);
-  uint8_t *out = malloc (65536);
-  if (!t.slots || !in || !out)
+  if (!t.slots || !in)
     die ("malloc failed");
   for (;;)
     {
@@ -1572,7 +1571,7 @@ rx_thread (void *unused)
             continue;
           dief ("udp recvmmsg", strerror (errno));
         }
-      struct
+      static struct
       {
         uint8_t *s;
         size_t fl;
@@ -1618,7 +1617,7 @@ rx_thread (void *unused)
             {
               uint8_t *pt[4], *calc[4];
               const uint8_t *ct[4], *ad[4], *nn[4];
-              static uint8_t nonce[4][32];
+              uint8_t nonce[4][32];
               uint8_t macbuf[4][32];
               size_t ptl = fr[i].fl - 12 - 16;
               for (int k = 0; k < 4; k++)
