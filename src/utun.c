@@ -101,6 +101,7 @@ static struct
   struct sockaddr_storage peer_ss;
   socklen_t peer_slen;
   long keepalive;
+  int icmp;
   unsigned seen;
 } C;
 enum
@@ -110,7 +111,8 @@ enum
   S_TUN = 4,
   S_UNDER = 8,
   S_PEER = 16,
-  S_KA = 32
+  S_KA = 32,
+  S_TRANS = 64
 };
 
 static char *
@@ -199,27 +201,26 @@ parse_peer (const char *v)
   if (buf[0] == '[')
     {
       char *rb = strchr (buf, ']');
-      if (!rb || rb[1] != ':')
-        dief ("Peer", "want [ip]:port");
+      if (!rb || (rb[1] && rb[1] != ':'))
+        dief ("Peer", "want [ip] or [ip]:port");
       *rb = 0;
       C.peer_fam = AF_INET6;
       if (inet_pton (AF_INET6, buf + 1, C.peer_ip) != 1)
         dief ("Peer", "bad address");
-      port = rb + 2;
+      port = rb[1] ? rb + 2 : NULL;
     }
   else
     {
       char *lc = strrchr (buf, ':');
-      if (!lc)
-        dief ("Peer", "want ip:port");
-      *lc = 0;
+      if (lc)
+        *lc = 0;
       C.peer_fam = AF_INET;
       if (inet_pton (AF_INET, buf, C.peer_ip) != 1)
         dief ("Peer", "bad address");
-      port = lc + 1;
+      port = lc ? lc + 1 : NULL;
     }
-  C.peer_port = plong ("Peer", port);
-  if (C.peer_port < 1 || C.peer_port > 65535)
+  C.peer_port = port ? plong ("Peer", port) : 0;
+  if (C.peer_port < 0 || C.peer_port > 65535)
     dief ("Peer", "bad port");
   if (C.peer_fam == AF_INET6)
     {
@@ -308,6 +309,14 @@ load_cfg (const char *path)
           scalar (S_PEER, k);
           parse_peer (v);
         }
+      else if (!strcmp (k, "Transport"))
+        {
+          scalar (S_TRANS, k);
+          if (!strcmp (v, "icmp"))
+            C.icmp = 1;
+          else if (strcmp (v, "udp"))
+            dief (k, "want udp or icmp");
+        }
       else if (!strcmp (k, "Keepalive"))
         {
           scalar (S_KA, k);
@@ -319,8 +328,10 @@ load_cfg (const char *path)
   fclose (f);
   if (!(C.seen & S_PSK))
     dief ("Psk", "missing");
-  if (!(C.seen & S_PORT))
+  if (!C.icmp && !(C.seen & S_PORT) && !(C.seen & S_PEER))
     dief ("ListenPort", "missing");
+  if ((C.seen & S_PORT) && C.icmp)
+    dief ("ListenPort", "not for icmp");
   if (C.port < 0 || C.port > 65535)
     dief ("ListenPort", "bad port");
   if (!(C.seen & S_TUN))
@@ -333,6 +344,10 @@ load_cfg (const char *path)
     dief ("Keepalive", "missing");
   if (C.keepalive < 0)
     dief ("Keepalive", "negative");
+  if ((C.seen & S_PEER) && C.icmp && C.peer_port)
+    dief ("Peer", "no port for icmp");
+  if ((C.seen & S_PEER) && !C.icmp && !C.peer_port)
+    dief ("Peer", "want ip:port");
 }
 
 static int nl_fd;
@@ -936,7 +951,7 @@ tun_write_gso (int fd, bool vnet, uint8_t *buf, size_t len, uint16_t gso_size)
 
 #define BATCH 128
 #define RXBATCH 64
-static int ufd, tfd;
+static int ufd, ufd6 = -1, tfd;
 static size_t frame_max, tun_mtu;
 static pthread_mutex_t state_mu = PTHREAD_MUTEX_INITIALIZER;
 static int ep_known;
@@ -990,6 +1005,52 @@ rand64 (void)
     die ("getrandom failed");
   return x;
 }
+
+static _Atomic unsigned icmp_seq;
+static void
+icmp_hdr (const struct sockaddr_storage *dst, uint8_t hdr[8],
+          const uint8_t *payload, size_t len)
+{
+  int v6 = dst->ss_family == AF_INET6;
+  int client = (C.seen & S_PEER) != 0;
+  static uint16_t my_id;
+  if (!my_id)
+    my_id = (uint16_t)rand64 ();
+  uint16_t id = my_id;
+  if (!client)
+    id = ntohs (v6 ? ((const struct sockaddr_in6 *)dst)->sin6_port
+                   : ((const struct sockaddr_in *)dst)->sin_port);
+  memset (hdr, 0, 8);
+  hdr[0] = (uint8_t)(v6 ? (client ? 128 : 129) : (client ? 8 : 0));
+  hdr[4] = (uint8_t)(id >> 8);
+  hdr[5] = (uint8_t)id;
+  unsigned seq = atomic_fetch_add (&icmp_seq, 1);
+  hdr[6] = (uint8_t)(seq >> 8);
+  hdr[7] = (uint8_t)seq;
+(void)payload;
+  (void)len;
+}
+static int
+icmp_send (const struct sockaddr_storage *dst, socklen_t dl,
+           const uint8_t *payload, size_t len)
+{
+  uint8_t hdr[8];
+  icmp_hdr (dst, hdr, payload, len);
+  struct iovec iov[2] = { { hdr, 8 }, { (void *)payload, len } };
+  struct sockaddr_storage d = *dst;
+  if (d.ss_family == AF_INET6)
+    ((struct sockaddr_in6 *)&d)->sin6_port = 0;
+  else
+    ((struct sockaddr_in *)&d)->sin_port = 0;
+  struct msghdr mh;
+  memset (&mh, 0, sizeof mh);
+  mh.msg_name = &d;
+  mh.msg_namelen = dl;
+  mh.msg_iov = iov;
+  mh.msg_iovlen = 2;
+  int fd = dst->ss_family == AF_INET6 && ufd6 >= 0 ? ufd6 : ufd;
+  return sendmsg (fd, &mh, 0) >= 0 ? 0 : -1;
+}
 static void
 send_ctrl (const struct sockaddr_storage *dst, socklen_t dl, uint8_t type,
            uint64_t nonce)
@@ -999,7 +1060,9 @@ send_ctrl (const struct sockaddr_storage *dst, socklen_t dl, uint8_t type,
   for (int i = 0; i < 8; i++)
     body[1 + i] = (uint8_t)(nonce >> (8 * i));
   seal_frame (s, body, 9);
-  if (sendto (ufd, s, 12 + 9 + 16, 0, (const struct sockaddr *)dst, dl) > 0)
+  if ((C.icmp ? icmp_send (dst, dl, s, 12 + 9 + 16) == 0
+               : sendto (ufd, s, 12 + 9 + 16, 0,
+                         (const struct sockaddr *)dst, dl) > 0))
     atomic_store (&ka_deadline, time (NULL) + C.keepalive);
 }
 
@@ -1060,6 +1123,54 @@ tx_flush (struct txctx *t)
   pthread_mutex_unlock (&state_mu);
   if (!known)
     {
+      t->n = 0;
+      return;
+    }
+  if (C.icmp)
+    {
+      static uint8_t hdrs[BATCH][8];
+      static struct iovec iov[BATCH][2];
+      static struct mmsghdr msgs[BATCH];
+      struct sockaddr_storage d = dst;
+      if (d.ss_family == AF_INET6)
+        ((struct sockaddr_in6 *)&d)->sin6_port = 0;
+      else
+        ((struct sockaddr_in *)&d)->sin_port = 0;
+      for (int k = 0; k < t->n; k++)
+        {
+          uint8_t *slot = t->slots + (size_t)k * t->slot;
+          icmp_hdr (&dst, hdrs[k], slot, t->lens[k]);
+          iov[k][0].iov_base = hdrs[k];
+          iov[k][0].iov_len = 8;
+          iov[k][1].iov_base = slot;
+          iov[k][1].iov_len = t->lens[k];
+          memset (&msgs[k], 0, sizeof msgs[k]);
+          msgs[k].msg_hdr.msg_name = &d;
+          msgs[k].msg_hdr.msg_namelen = dl;
+          msgs[k].msg_hdr.msg_iov = iov[k];
+          msgs[k].msg_hdr.msg_iovlen = 2;
+        }
+      int fd = dst.ss_family == AF_INET6 && ufd6 >= 0 ? ufd6 : ufd;
+      int done = 0;
+      while (done < t->n)
+        {
+          int r = sendmmsg (fd, msgs + done, (unsigned)(t->n - done), MSG_ZEROCOPY);
+          if (r < 0)
+            {
+              if (errno == EINTR)
+                continue;
+              break;
+            }
+          done += r;
+        }
+      char ebuf[512];
+      while (recv (fd, ebuf, sizeof ebuf, MSG_ERRQUEUE | MSG_DONTWAIT) > 0)
+        {
+        }
+      atomic_store (&ka_deadline,
+                    (long)atomic_load_explicit (&tx_now_sec,
+                                                memory_order_relaxed)
+                        + C.keepalive);
       t->n = 0;
       return;
     }
@@ -1624,7 +1735,18 @@ rx_thread (void *unused)
           if (!(pfds[0].revents & POLLIN))
             continue;
         }
-      int n = recvmmsg (ufd, msgs, RXBATCH, MSG_WAITFORONE, NULL);
+      int rfd = ufd;
+      if (ufd6 >= 0)
+        {
+          struct pollfd pfds[2] = {
+            { .fd = ufd, .events = POLLIN },
+            { .fd = ufd6, .events = POLLIN },
+          };
+          if (poll (pfds, 2, -1) <= 0)
+            continue;
+          rfd = (pfds[1].revents & POLLIN) ? ufd6 : ufd;
+        }
+      int n = recvmmsg (rfd, msgs, RXBATCH, MSG_WAITFORONE, NULL);
       if (n < 0)
         {
           if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
@@ -1643,6 +1765,32 @@ rx_thread (void *unused)
         {
           size_t fl = msgs[i].msg_len;
           uint8_t *s = buf + (size_t)i * slot;
+          if (C.icmp)
+            {
+              int v6 = names[i].ss_family == AF_INET6;
+              size_t off = v6 ? 0 : (size_t)(s[0] & 15U) * 4U;
+              int client = (C.seen & S_PEER) != 0;
+              uint8_t want = (uint8_t)(v6 ? (client ? 129 : 128)
+                                          : (client ? 0 : 8));
+              if (fl < off + 8 || s[off] != want)
+                continue;
+              uint16_t id = (uint16_t)(s[off + 4] << 8 | s[off + 5]);
+              if (v6)
+                ((struct sockaddr_in6 *)&names[i])->sin6_port = htons (id);
+              else
+                ((struct sockaddr_in *)&names[i])->sin_port = htons (id);
+              s += off + 8;
+              fl -= off + 8;
+              if (nf < RXBATCH * 48)
+                {
+                  fr[nf].s = s;
+                  fr[nf].fl = fl;
+                  fr[nf].ni = i;
+                  fr[nf].pre = 0;
+                  nf++;
+                }
+              continue;
+            }
           int seg = 0;
           for (struct cmsghdr *cm = CMSG_FIRSTHDR (&msgs[i].msg_hdr); cm;
                cm = CMSG_NXTHDR (&msgs[i].msg_hdr, cm))
@@ -1749,22 +1897,47 @@ main (int argc, char **argv)
       ep_known = 1;
     }
   tfd = open_tun ((int)tun_mtu);
-  int fam = has_peer ? C.peer_fam : AF_INET6;
-  ufd = socket (fam, SOCK_DGRAM, 0);
+  int fam = has_peer ? C.peer_fam : (C.icmp ? AF_INET : AF_INET6);
+  int bufsz = 8 * 1024 * 1024;
+  ufd = C.icmp ? socket (fam, SOCK_RAW,
+                         fam == AF_INET6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP)
+               : socket (fam, SOCK_DGRAM, 0);
   if (ufd < 0)
-    die ("udp socket failed");
-  if (!has_peer)
+    die ("socket failed");
+  if (!has_peer && C.icmp)
+    {
+      ufd6 = socket (AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+      if (ufd6 < 0)
+        die ("socket failed");
+      int off6 = 2;
+      setsockopt (ufd6, IPPROTO_IPV6, IPV6_CHECKSUM, &off6, sizeof off6);
+      setsockopt (ufd6, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof bufsz);
+      setsockopt (ufd6, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof bufsz);
+    }
+  if (!has_peer && !C.icmp)
     {
       int zero = 0;
       if (setsockopt (ufd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero) < 0)
         die ("set v6only failed");
     }
   int one = 1;
-  setsockopt (ufd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
-  int bufsz = 8 * 1024 * 1024;
+  if (!C.icmp)
+    setsockopt (ufd, IPPROTO_UDP, UDP_GRO, &one, sizeof one);
+  else
+    {
+      int off = 2;
+      if (fam == AF_INET6)
+        setsockopt (ufd, IPPROTO_IPV6, IPV6_CHECKSUM, &off, sizeof off);
+      else
+        setsockopt (ufd, IPPROTO_IP, IP_CHECKSUM, &off, sizeof off);
+      setsockopt (ufd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof one);
+    }
   setsockopt (ufd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof bufsz);
   setsockopt (ufd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof bufsz);
-  if (fam == AF_INET6)
+  if (C.icmp)
+    {
+    }
+  else if (fam == AF_INET6)
     {
       struct sockaddr_in6 s;
       memset (&s, 0, sizeof s);
