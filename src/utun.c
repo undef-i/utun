@@ -1021,7 +1021,7 @@ tx_encrypt_batch (struct txctx *t)
         {
           uint8_t *ct[4], *mc[4];
           const uint8_t *pt[4], *ad[4], *nn[4];
-          uint8_t nonce[4][32];
+          uint8_t nonce[4][32] = { 0 };
           uint8_t mac[4][32];
           size_t pt_len = t->lens[i] - 12 - 16;
           for (int k = 0; k < 4; k++)
@@ -1617,7 +1617,7 @@ rx_thread (void *unused)
             {
               uint8_t *pt[4], *calc[4];
               const uint8_t *ct[4], *ad[4], *nn[4];
-              uint8_t nonce[4][32];
+              uint8_t nonce[4][32] = { 0 };
               uint8_t macbuf[4][32];
               size_t ptl = fr[i].fl - 12 - 16;
               for (int k = 0; k < 4; k++)
