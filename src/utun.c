@@ -1301,36 +1301,85 @@ struct rxctx
   size_t pend_len;
   uint16_t pend_cs, pend_co;
 };
+#define WQ_N 512
+static struct
+{
+  uint8_t *pkt;
+  size_t len;
+  uint16_t cs, co, gso;
+} wq[WQ_N];
+static int wq_head, wq_tail;
+static int
+tun_try_write (const uint8_t *pkt, size_t len, uint16_t cs, uint16_t co,
+               uint16_t gso)
+{
+  if (gso || !(vnet_ok && cs != 0xffff))
+    return tun_write_gso (tfd, vnet_ok, (uint8_t *)pkt, len, gso) < 0
+               ? -1
+               : 0;
+  uint8_t hdr[TUN_VNET_HDR_LEN] = { 0 };
+  struct virtio_net_hdr *v = (void *)hdr;
+  v->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+  v->csum_start = cs;
+  v->csum_offset = co;
+  struct iovec iov[2] = {
+    { .iov_base = hdr, .iov_len = sizeof hdr },
+    { .iov_base = (void *)pkt, .iov_len = len },
+  };
+  ssize_t w;
+  do
+    w = writev (tfd, iov, 2);
+  while (w < 0 && errno == EINTR);
+  return w < 0 ? -1 : 0;
+}
+static void
+wq_drain (void)
+{
+  while (wq_head != wq_tail)
+    {
+      int i = wq_head;
+      if (tun_try_write (wq[i].pkt, wq[i].len, wq[i].cs, wq[i].co,
+                         wq[i].gso)
+          < 0)
+        {
+          if (errno != EAGAIN && errno != EWOULDBLOCK)
+            {
+              free (wq[i].pkt);
+              wq_head = (wq_head + 1) % WQ_N;
+              continue;
+            }
+          return;
+        }
+      free (wq[i].pkt);
+      wq_head = (wq_head + 1) % WQ_N;
+    }
+}
 static void
 gro_write (struct rxctx *x, const uint8_t *pkt, size_t len, uint16_t cs,
            uint16_t co, uint16_t gso_size)
 {
-  if (gso_size)
-    {
-      tun_write_gso (tfd, vnet_ok, (uint8_t *)pkt, len, gso_size);
-    }
-  else if (vnet_ok && cs != 0xffff)
-    {
-      uint8_t hdr[TUN_VNET_HDR_LEN] = { 0 };
-      struct virtio_net_hdr *v = (void *)hdr;
-      v->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-      v->csum_start = cs;
-      v->csum_offset = co;
-      struct iovec iov[2] = {
-        { .iov_base = hdr, .iov_len = sizeof hdr },
-        { .iov_base = (void *)pkt, .iov_len = len },
-      };
-      ssize_t w;
-      do
-        w = writev (tfd, iov, 2);
-      while (w < 0 && errno == EINTR);
-      (void)w;
-    }
-  else
-    {
-      tun_write_gso (tfd, vnet_ok, (uint8_t *)pkt, len, 0);
-    }
   (void)x;
+  wq_drain ();
+  if (wq_head == wq_tail)
+    {
+      if (tun_try_write (pkt, len, cs, co, gso_size) == 0)
+        return;
+      if (errno != EAGAIN && errno != EWOULDBLOCK)
+        return;
+    }
+  int next = (wq_tail + 1) % WQ_N;
+  if (next == wq_head)
+    return;
+  uint8_t *copy = malloc (len);
+  if (!copy)
+    return;
+  memcpy (copy, pkt, len);
+  wq[wq_tail].pkt = copy;
+  wq[wq_tail].len = len;
+  wq[wq_tail].cs = cs;
+  wq[wq_tail].co = co;
+  wq[wq_tail].gso = gso_size;
+  wq_tail = next;
 }
 static void
 gro_flush (struct rxctx *x)
@@ -1563,6 +1612,17 @@ rx_thread (void *unused)
         {
           msgs[i].msg_hdr.msg_namelen = sizeof names[i];
           msgs[i].msg_hdr.msg_controllen = sizeof cbufs[i];
+        }
+      if (wq_head != wq_tail)
+        {
+          struct pollfd pfds[2] = {
+            { .fd = ufd, .events = POLLIN },
+            { .fd = tfd, .events = POLLOUT },
+          };
+          if (poll (pfds, 2, -1) > 0 && (pfds[1].revents & POLLOUT))
+            wq_drain ();
+          if (!(pfds[0].revents & POLLIN))
+            continue;
         }
       int n = recvmmsg (ufd, msgs, RXBATCH, MSG_WAITFORONE, NULL);
       if (n < 0)
