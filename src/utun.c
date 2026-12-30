@@ -929,9 +929,7 @@ tun_write_gso (int fd, bool vnet, uint8_t *buf, size_t len, uint16_t gso_size)
       v->csum_start = (uint16_t)ip_len;
       size_t addr_len = v6 ? 16U : 4U;
       size_t addr_at = v6 ? 8U : 12U;
-      uint16_t plen
-          = (uint16_t)(proto == IPPROTO_UDP ? transport_len + gso_size
-                                            : len - ip_len);
+      uint16_t plen = (uint16_t)(len - ip_len);
       uint16_t pseudo
           = csum (NULL, 0,
                   pseudo_csum (proto, buf + addr_at, buf + addr_at + addr_len,
